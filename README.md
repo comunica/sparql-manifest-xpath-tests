@@ -90,6 +90,8 @@ which are `xsd:string`, `xsd:boolean`, `xsd:dateTime` and the numeric ones,
 a constructor function that SPARQL does not have,
 or a function or operator on arguments that SPARQL does not define it for, such as `SUBSTR` with an `xsd:double` position.
 Such a test explains this in a comment in its query.
+As SPARQL requires a type error for `SUBSTR` with a position or length that is not an `xsd:integer`,
+those tests are marked with `rdft:approval rdft:Rejected`, which test runners such as rdf-test-suite skip by default.
 
 ## Development Setup
 

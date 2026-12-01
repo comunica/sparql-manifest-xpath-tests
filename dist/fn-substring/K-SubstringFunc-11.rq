@@ -3,7 +3,7 @@
 # Expecting:
 #   <assert-true/>
 # The test case is defined at https://github.com/w3c/qt3tests/blob/201a6e466940cdfc727f4babfedcde5332b9f578/fn/substring.xml#L386
-# The test needs SUBSTR with a position or length that is not an xsd:integer, which SPARQL does not define
+# The test needs SUBSTR with a position or length that is not an xsd:integer, for which SPARQL requires a type error, so the test is rejected
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 ASK {
   BIND(( SUBSTR( "12345" , "1"^^xsd:integer , ( "0"^^xsd:integer / "0E0"^^xsd:double ) ) = "" ) AS ?result)
