@@ -10,6 +10,7 @@
  * - manifest.ttl: the tests that only need what SPARQL defines,
  * - extensions.ttl: the tests that need XPath functions or operators beyond what SPARQL defines, such as on xsd:date,
  * - errors.ttl: the tests that accept an error, which also pass on engines that fail for another reason.
+ * Tests for which SPARQL requires a type error where XPath gives a result are marked as rejected.
  * The left-out test cases are listed with the reason in left-out.tsv,
  * and LICENSE.txt holds the license of the tests, which are derived from QT3.
  *
@@ -23,7 +24,8 @@ import { completeGeneratorContext } from '@traqula/rules-sparql-1-2';
 import type { Element } from 'slimdom';
 import { parseXmlDocument, serializeToWellFormedString } from 'slimdom';
 import { acceptsError, assertionToSparql } from './assertions.ts';
-import { extensionReasons } from './extensions.ts';
+import type { Extension } from './extensions.ts';
+import { findExtensions } from './extensions.ts';
 import { RESULT_VARIABLE, XSD_PREFIX_DECLARATION } from './sparqlAst.ts';
 import { UnsupportedError } from './UnsupportedError.ts';
 import { xpathToSparql } from './xpathToSparql.ts';
@@ -77,6 +79,7 @@ const PREFIXES = `@prefix dct: <http://purl.org/dc/terms/> .
 @prefix mf: <http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#> .
 @prefix qt: <http://www.w3.org/2001/sw/DataAccess/tests/test-query#> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix rdft: <http://www.w3.org/ns/rdftest#> .
 `;
 
 /**
@@ -85,6 +88,7 @@ const PREFIXES = `@prefix dct: <http://purl.org/dc/terms/> .
 interface GeneratedTest {
   name: string;
   kind: Kind;
+  rejected: boolean;
   query: string;
   description: string;
   url: string;
@@ -293,18 +297,35 @@ function commentLines(text: string): string {
 }
 
 /**
- * Generate the ASK query of a test case, and determine the kind of the test.
+ * Serialize why a test needs more than SPARQL defines as SPARQL comment lines.
+ * @param extensions What the test needs beyond SPARQL.
+ * @returns The comment lines, each preceded by a line break.
+ */
+function extensionsComment(extensions: Extension[]): string {
+  return [
+    { contradictsSparql: false, consequence: 'which SPARQL does not define' },
+    { contradictsSparql: true, consequence: 'for which SPARQL requires a type error, so the test is rejected' },
+  ].map(({ contradictsSparql, consequence }) => {
+    const descriptions = extensions
+      .filter(extension => extension.contradictsSparql === contradictsSparql)
+      .map(extension => extension.description);
+    return descriptions.length > 0 ? `\n# The test needs ${descriptions.join(', ')}, ${consequence}` : '';
+  }).join('');
+}
+
+/**
+ * Generate the ASK query of a test case, and determine the kind of the test and whether it is rejected.
  * @param testSetName The name of the test set.
  * @param testCase The test-case element.
  * @param url The URL of the definition of the test case.
- * @returns The query and the kind of the test.
+ * @returns The query, the kind of the test, and whether it is rejected.
  * @throws {UnsupportedError} If the test case cannot be expressed in SPARQL.
  */
 function testCaseQuery(
   testSetName: string,
   testCase: Element,
   url: string,
-): { query: string; kind: Kind } {
+): Pick<GeneratedTest, 'query' | 'kind' | 'rejected'> {
   const test = childElements(testCase, 'test')[0].textContent!;
   const expression = xpathToSparql(test);
 
@@ -312,8 +333,9 @@ function testCaseQuery(
   // NOTE: only one root assertion, otherwise wrapped in `any-of` or `all-of`
   const assertionElement = childElements(testCase, 'result')[0].children[0];
   const assertion = assertionToSparql(assertionElement);
-  const reasons = extensionReasons(expression, assertion);
-  const kind: Kind = acceptsError(assertion) ? 'errors' : (reasons.length > 0 ? 'extensions' : 'sparql');
+  const extensions = findExtensions(expression, assertion);
+  const kind: Kind = acceptsError(assertion) ? 'errors' : (extensions.length > 0 ? 'extensions' : 'sparql');
+  const rejected = kind === 'extensions' && extensions.some(extension => extension.contradictsSparql);
 
   // The serializer declares the namespace of the test set on the element, which the test set declares on its root
   const expected = serializeToWellFormedString(assertionElement)
@@ -322,14 +344,14 @@ function testCaseQuery(
 ${commentLines(test)}
 # Expecting:
 ${commentLines(expected)}
-# The test case is defined at ${url}${kind === 'extensions' ? `\n# The test needs ${reasons.join(', ')}, which SPARQL does not define` : ''}
+# The test case is defined at ${url}${kind === 'extensions' ? extensionsComment(extensions) : ''}
 ${XSD_PREFIX_DECLARATION}
 ASK {
   BIND(${sparql(expression)} AS ?${RESULT_VARIABLE})
   FILTER(${sparql(assertion)})
 }
 `;
-  return { query, kind };
+  return { query, kind, rejected };
 }
 
 /**
@@ -399,10 +421,10 @@ ${entries.length > 0 ? `\n${entries.join('\n\n')}\n` : ''}`;
  * @param test The generated test.
  * @returns The manifest entry in Turtle.
  */
-function manifestEntry({ name, description, url }: GeneratedTest): string {
+function manifestEntry({ name, description, url, rejected }: GeneratedTest): string {
   const id = encodeURIComponent(name);
   return `<#${id}> a mf:QueryEvaluationTest ;
-  mf:name ${turtleString(name)} ;${description ? `\n  rdfs:comment ${turtleString(description)} ;` : ''}
+  mf:name ${turtleString(name)} ;${description ? `\n  rdfs:comment ${turtleString(description)} ;` : ''}${rejected ? '\n  rdft:approval rdft:Rejected ;' : ''}
   rdfs:seeAlso <${url}> ;
   mf:action [ qt:query <${id}.rq> ] ;
   mf:result <../true.srj> .`;
@@ -487,8 +509,10 @@ ${w3cLicense}`);
   const tests = results.flatMap(result => result.tests);
   process.stdout.write(`Generated ${nonEmptyTestSets.length} test sets with\n`);
   for (const kind of KIND_NAMES) {
-    const testsCount = tests.filter(test => test.kind === kind).length;
-    process.stdout.write(`  ${testsCount} tests in ${KINDS[kind].file}\n`);
+    const kindTests = tests.filter(test => test.kind === kind);
+    const rejectedCount = kindTests.filter(test => test.rejected).length;
+    process.stdout.write(`  ${kindTests.length} tests in ${KINDS[kind].file}${
+      rejectedCount > 0 ? `, of which ${rejectedCount} rejected` : ''}\n`);
   }
   process.stdout.write(`Left out ${leftOut.length} tests, which left-out.tsv lists\n`);
   const categoryCounts = Map.groupBy(leftOut, ({ error }) => error.category);
